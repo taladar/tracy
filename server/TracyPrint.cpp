@@ -158,8 +158,8 @@ static inline void PrintSecondsFrac( char*& buf, uint64_t v )
 const char* TimeToString( int64_t _ns )
 {
     enum { Pool = 8 };
-    static char bufpool[Pool][64];
-    static int bufsel = 0;
+    thread_local char bufpool[Pool][64];
+    thread_local int bufsel = 0;
     char* buf = bufpool[bufsel];
     char* bufstart = buf;
     bufsel = ( bufsel + 1 ) % Pool;
@@ -239,8 +239,8 @@ const char* TimeToString( int64_t _ns )
 const char* TimeToStringExact( int64_t _ns )
 {
     enum { Pool = 8 };
-    static char bufpool[Pool][64];
-    static int bufsel = 0;
+    thread_local char bufpool[Pool][64];
+    thread_local int bufsel = 0;
     char* buf = bufpool[bufsel];
     char* bufstart = buf;
     bufsel = ( bufsel + 1 ) % Pool;
@@ -259,84 +259,96 @@ const char* TimeToStringExact( int64_t _ns )
 
     const char* numStart = buf;
 
+    const uint64_t day_ns = 1000ull * 1000 * 1000 * 60 * 60 * 24;
+    const uint64_t hour_ns = 1000ull * 1000 * 1000 * 60 * 60;
+    const uint64_t min_ns = 1000ull * 1000 * 1000 * 60;
+    const uint64_t sec_ns = 1000ull * 1000 * 1000;
+
     if( ns >= 1000ll * 1000 * 1000 * 60 * 60 * 24 )
     {
-        const auto d = int64_t( ns / ( 1000ll * 1000 * 1000 * 60 * 60 * 24 ) );
-        const auto h = int64_t( ns / ( 1000ll * 1000 * 1000 * 60 * 60 ) - d * 24 );
-        const auto m = int64_t( ns / ( 1000ll * 1000 * 1000 * 60 ) - d * ( 60 * 24 ) - h * 60 );
-        const auto s = int64_t( ns / ( 1000ll * 1000 * 1000 ) - d * ( 60 * 60 * 24 ) - h * ( 60 * 60 ) - m * 60 );
-        if( d < 100 )
+        const auto d_val = ns / day_ns;
+        ns -= d_val * day_ns;
+        const auto h_val = ns / hour_ns;
+        ns -= h_val * hour_ns;
+        const auto m_val = ns / min_ns;
+        ns -= m_val * min_ns;
+        const auto s_val = ns / sec_ns;
+        ns -= s_val * sec_ns;
+
+        if( d_val < 100 )
         {
-            PrintTinyInt( buf, d );
+            PrintTinyInt( buf, (int64_t)d_val );
             *buf++ = 'd';
         }
         else
         {
-            memcpy( buf, "100+d", 5 );
-            buf += 5;
+            buf += sprintf( buf, "%" PRIu64 "d", d_val );
         }
-        PrintTinyInt0( buf, h );
+        PrintTinyInt0( buf, (int64_t)h_val );
         *buf++ = ':';
-        PrintTinyInt0( buf, m );
+        PrintTinyInt0( buf, (int64_t)m_val );
         *buf++ = ':';
-        PrintTinyInt0( buf, s );
-        ns %= 1000ll * 1000 * 1000;
+        PrintTinyInt0( buf, (int64_t)s_val );
     }
-    else if( ns >= 1000ll * 1000 * 1000 * 60 * 60 )
+    else if( ns >= hour_ns )
     {
-        const auto h = int64_t( ns / ( 1000ll * 1000 * 1000 * 60 * 60 ) );
-        const auto m = int64_t( ns / ( 1000ll * 1000 * 1000 * 60 ) - h * 60 );
-        const auto s = int64_t( ns / ( 1000ll * 1000 * 1000 ) - h * ( 60 * 60 ) - m * 60 );
-        PrintTinyInt( buf, h );
+        const auto h_val = ns / hour_ns;
+        ns -= h_val * hour_ns;
+        const auto m_val = ns / min_ns;
+        ns -= m_val * min_ns;
+        const auto s_val = ns / sec_ns;
+        ns -= s_val * sec_ns;
+
+        PrintTinyInt( buf, (int64_t)h_val );
         *buf++ = ':';
-        PrintTinyInt0( buf, m );
+        PrintTinyInt0( buf, (int64_t)m_val );
         *buf++ = ':';
-        PrintTinyInt0( buf, s );
-        ns %= 1000ll * 1000 * 1000;
+        PrintTinyInt0( buf, (int64_t)s_val );
     }
-    else if( ns >= 1000ll * 1000 * 1000 * 60 )
+    else if( ns >= min_ns )
     {
-        const auto m = int64_t( ns / ( 1000ll * 1000 * 1000 * 60 ) );
-        const auto s = int64_t( ns / ( 1000ll * 1000 * 1000 ) - m * 60 );
-        PrintTinyInt( buf, m );
+        const auto m_val = ns / min_ns;
+        ns -= m_val * min_ns;
+        const auto s_val = ns / sec_ns;
+        ns -= s_val * sec_ns;
+
+        PrintTinyInt( buf, (int64_t)m_val );
         *buf++ = ':';
-        PrintTinyInt0( buf, s );
-        ns %= 1000ll * 1000 * 1000;
+        PrintTinyInt0( buf, (int64_t)s_val );
     }
-    else if( ns >= 1000ll * 1000 * 1000 )
+    else if( ns >= sec_ns )
     {
-        PrintTinyInt( buf, int64_t( ns / ( 1000ll * 1000 * 1000 ) ) );
+        PrintTinyInt( buf, (int64_t)( ns / sec_ns ) );
         *buf++ = 's';
-        ns %= 1000ll * 1000 * 1000;
+        ns %= sec_ns;
     }
 
     if( ns > 0 )
     {
         if( buf != numStart ) *buf++ = ' ';
-        if( ns >= 1000ll * 1000 )
+        if( ns >= 1000ull * 1000 )
         {
-            PrintSmallInt0( buf, int64_t( ns / ( 1000ll * 1000 ) ) );
+            buf += sprintf( buf, "%03llu", ns / ( 1000ull * 1000 ) );
             *buf++ = ',';
-            ns %= 1000ll * 1000;
+            ns %= 1000ull * 1000;
         }
         else
         {
             memcpy( buf, "000,", 4 );
             buf += 4;
         }
-        if( ns >= 1000ll )
+        if( ns >= 1000ull )
         {
-            PrintSmallInt0( buf, int64_t( ns / 1000ll ) );
+            buf += sprintf( buf, "%03llu", ns / 1000ull );
             *buf++ = ',';
-            ns %= 1000ll;
+            ns %= 1000ull;
         }
         else
         {
             memcpy( buf, "000,", 4 );
             buf += 4;
         }
-        PrintSmallInt0( buf, ns );
-        *buf++ = 'n';
+        buf += sprintf( buf, "%03" PRIu64, ns );        *buf++ = 'n';
         *buf++ = 's';
     }
     else
@@ -353,8 +365,8 @@ const char* TimeToStringExact( int64_t _ns )
 const char* MemSizeToString( int64_t val )
 {
     enum { Pool = 8 };
-    static char bufpool[Pool][64];
-    static int bufsel = 0;
+    thread_local char bufpool[Pool][64];
+    thread_local int bufsel = 0;
     char* buf = bufpool[bufsel];
     bufsel = ( bufsel + 1 ) % Pool;
 
@@ -431,8 +443,8 @@ const char* LocationToString( const char* fn, uint32_t line )
     if( line == 0 ) return fn;
 
     enum { Pool = 8 };
-    static char bufpool[Pool][4096];
-    static int bufsel = 0;
+    thread_local char bufpool[Pool][4096];
+    thread_local int bufsel = 0;
     char* buf = bufpool[bufsel];
     bufsel = ( bufsel + 1 ) % Pool;
 
@@ -446,8 +458,8 @@ namespace detail
 char* RealToStringGetBuffer()
 {
     enum { Pool = 8 };
-    static char bufpool[Pool][64];
-    static int bufsel = 0;
+    thread_local char bufpool[Pool][64];
+    thread_local int bufsel = 0;
     char* buf = bufpool[bufsel];
     bufsel = ( bufsel + 1 ) % Pool;
     return buf;

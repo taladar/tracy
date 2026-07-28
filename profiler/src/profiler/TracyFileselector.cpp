@@ -8,30 +8,47 @@
 #  endif
 #endif
 
+#include <cstdio>
+
 namespace tracy::Fileselector
 {
 
 static bool s_hasFailed = false;
+static bool s_nfdInitialized = false;
+static bool s_nfdError = false;
 
 void Init()
 {
 #if !defined TRACY_NO_FILESELECTOR && !defined __EMSCRIPTEN__
-    NFD_Init();
+    const auto res = NFD_Init();
+    if( res == NFD_OKAY )
+    {
+        s_nfdInitialized = true;
+    }
+    else
+    {
+        s_nfdError = true;
+        fprintf( stderr, "NFD_Init failed: %s\n", NFD_GetError() );
+    }
 #endif
 }
 
 void Shutdown()
 {
 #if !defined TRACY_NO_FILESELECTOR && !defined __EMSCRIPTEN__
-    NFD_Quit();
+    if( s_nfdInitialized )
+    {
+        NFD_Quit();
+    }
 #endif
 }
 
 bool HasFailed()
 {
-    if( s_hasFailed )
+    if( s_hasFailed || s_nfdError )
     {
         s_hasFailed = false;
+        s_nfdError = false;
         return true;
     }
     else
@@ -75,6 +92,7 @@ static bool OpenFileImpl( const char* ext, const char* desc, const std::function
     }, ext );
     return true;
 #  else
+    if( !s_nfdInitialized ) return false;
     nfdu8filteritem_t filter = { desc, ext };
     nfdu8char_t* fn;
     const auto res = NFD_OpenDialogU8( &fn, &filter, 1, nullptr );
@@ -84,9 +102,14 @@ static bool OpenFileImpl( const char* ext, const char* desc, const std::function
         NFD_FreePathU8( fn );
         return true;
     }
+    else if( res == NFD_ERROR )
+    {
+        fprintf( stderr, "NFD_OpenDialogU8 failed: %s\n", NFD_GetError() );
+        return false;
+    }
     else
     {
-        return res != NFD_ERROR;
+        return false;
     }
 #  endif
 #endif
@@ -96,6 +119,8 @@ static bool OpenFileImpl( const char* ext, const char* desc, const std::function
 static bool SaveFileImpl( const char* ext, const char* desc, const std::function<void(const char*)>& callback )
 {
 #if !defined TRACY_NO_FILESELECTOR && !defined __EMSCRIPTEN__
+    if( !s_nfdInitialized ) return false;
+
     nfdu8filteritem_t filter = { desc, ext };
     nfdu8char_t* fn;
     const auto res = NFD_SaveDialogU8( &fn, &filter, 1, nullptr, nullptr );
@@ -105,9 +130,14 @@ static bool SaveFileImpl( const char* ext, const char* desc, const std::function
         NFD_FreePathU8( fn );
         return true;
     }
+    else if( res == NFD_ERROR )
+    {
+        fprintf( stderr, "NFD_SaveDialogU8 failed: %s\n", NFD_GetError() );
+        return false;
+    }
     else
     {
-        return res != NFD_ERROR;
+        return false;
     }
 #endif
     return false;
@@ -115,12 +145,12 @@ static bool SaveFileImpl( const char* ext, const char* desc, const std::function
 
 void OpenFile( const char* ext, const char* desc, const std::function<void(const char*)>& callback )
 {
-    if( !OpenFileImpl( ext, desc, callback ) ) s_hasFailed = true;
+    if( s_nfdError || !OpenFileImpl( ext, desc, callback ) ) s_hasFailed = true;
 }
 
 void SaveFile( const char* ext, const char* desc, const std::function<void(const char*)>& callback )
 {
-    if( !SaveFileImpl( ext, desc, callback ) ) s_hasFailed = true;
+    if( s_nfdError || !SaveFileImpl( ext, desc, callback ) ) s_hasFailed = true;
 }
 
 }

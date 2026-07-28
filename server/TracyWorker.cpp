@@ -4578,10 +4578,10 @@ bool Worker::Process( const QueueItem& ev )
         ProcessGpuContextName( ev.gpuContextName );
         break;
     case QueueType::MemAlloc:
-        ProcessMemAlloc( ev.memAlloc );
+        ProcessMemAlloc( ev.memAlloc, 0 );
         break;
     case QueueType::MemAllocNamed:
-        ProcessMemAllocNamed( ev.memAlloc );
+        ProcessMemAllocNamed( ev.memAlloc, 0 );
         break;
     case QueueType::MemFree:
         ProcessMemFree( ev.memFree );
@@ -4971,11 +4971,11 @@ void Worker::MemFreeFailure( uint64_t thread )
     m_failureData.callstack = m_serialNextCallstack;
 }
 
-void Worker::MemAllocTwiceFailure( uint64_t thread )
+void Worker::MemAllocTwiceFailure( uint64_t thread, uint32_t callstackId )
 {
     m_failure = Failure::MemAllocTwice;
     m_failureData.thread = thread;
-    m_failureData.callstack = m_serialNextCallstack;
+    m_failureData.callstack = callstackId;
 }
 
 void Worker::FrameEndFailure()
@@ -5450,6 +5450,7 @@ void Worker::ProcessLockMark( const QueueLockMark& ev )
     auto it = lockmap.timeline.end();
     for(;;)
     {
+        if( it == lockmap.timeline.begin() ) return;
         --it;
         if( it->ptr->thread == thread )
         {
@@ -5962,11 +5963,11 @@ void Worker::ProcessGpuContextName( const QueueGpuContextName& ev )
     ctx->name = StringIdx( idx );
 }
 
-MemEvent* Worker::ProcessMemAllocImpl( MemData& memdata, const QueueMemAlloc& ev )
+MemEvent* Worker::ProcessMemAllocImpl( MemData& memdata, const QueueMemAlloc& ev, uint32_t callstackId )
 {
     if( memdata.active.find( ev.ptr ) != memdata.active.end() )
     {
-        MemAllocTwiceFailure( ev.thread );
+        MemAllocTwiceFailure( ev.thread, callstackId );
         return nullptr;
     }
 
@@ -6036,13 +6037,13 @@ MemEvent* Worker::ProcessMemFreeImpl( MemData& memdata, const QueueMemFree& ev )
     return &mem;
 }
 
-MemEvent* Worker::ProcessMemAlloc( const QueueMemAlloc& ev )
+MemEvent* Worker::ProcessMemAlloc( const QueueMemAlloc& ev, uint32_t callstackId )
 {
     assert( m_memNamePayload == 0 );
-    return ProcessMemAllocImpl( *m_data.memory, ev );
+    return ProcessMemAllocImpl( *m_data.memory, ev, callstackId );
 }
 
-MemEvent* Worker::ProcessMemAllocNamed( const QueueMemAlloc& ev )
+MemEvent* Worker::ProcessMemAllocNamed( const QueueMemAlloc& ev, uint32_t callstackId )
 {
     assert( m_memNamePayload != 0 );
     auto memname = m_memNamePayload;
@@ -6054,7 +6055,7 @@ MemEvent* Worker::ProcessMemAllocNamed( const QueueMemAlloc& ev )
         it = m_data.memNameMap.emplace( memname, m_slab.AllocInit<MemData>() ).first;
         it->second->name = memname;
     }
-    return ProcessMemAllocImpl( *it->second, ev );
+    return ProcessMemAllocImpl( *it->second, ev, callstackId );
 }
 
 MemEvent* Worker::ProcessMemFree( const QueueMemFree& ev )
@@ -6080,7 +6081,7 @@ MemEvent* Worker::ProcessMemFreeNamed( const QueueMemFree& ev )
 
 void Worker::ProcessMemAllocCallstack( const QueueMemAlloc& ev )
 {
-    auto mem = ProcessMemAlloc( ev );
+    auto mem = ProcessMemAlloc( ev, m_serialNextCallstack );
     assert( m_serialNextCallstack != 0 );
     if( mem ) mem->SetCsAlloc( m_serialNextCallstack );
     m_serialNextCallstack = 0;
@@ -6098,7 +6099,7 @@ void Worker::ProcessMemAllocCallstackNamed( const QueueMemAlloc& ev )
         it = m_data.memNameMap.emplace( memname, m_slab.AllocInit<MemData>() ).first;
         it->second->name = memname;
     }
-    auto mem = ProcessMemAllocImpl( *it->second, ev );
+    auto mem = ProcessMemAllocImpl( *it->second, ev, m_serialNextCallstack );
     assert( m_serialNextCallstack != 0 );
     if( mem ) mem->SetCsAlloc( m_serialNextCallstack );
     m_serialNextCallstack = 0;
