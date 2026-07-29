@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
 #include <wayland-client.h>
@@ -182,8 +183,6 @@ static EGLContext s_eglCtx;
 static EGLSurface s_eglSurf;
 static struct xdg_surface* s_xdgSurf;
 static struct xdg_toplevel* s_toplevel;
-static struct wl_seat* s_seat;
-static struct wl_pointer* s_pointer;
 static struct wl_cursor_theme* s_cursorTheme;
 static struct wl_surface* s_cursorSurf;
 static int32_t s_cursorX, s_cursorY;
@@ -196,16 +195,60 @@ static struct wp_fractional_scale_v1* s_fracSurf;
 static struct wp_viewporter* s_viewporter;
 static struct wp_viewport* s_viewport;
 static struct wp_cursor_shape_manager_v1* s_cursorShape;
-static struct wp_cursor_shape_device_v1* s_cursorShapeDev;
-static struct wl_keyboard* s_keyboard;
 static struct xkb_context* s_xkbCtx;
-static struct xkb_keymap* s_xkbKeymap;
-static struct xkb_state* s_xkbState;
-static struct xkb_compose_table* s_xkbComposeTable;
-static struct xkb_compose_state* s_xkbComposeState;
-static xkb_mod_index_t s_xkbCtrl, s_xkbAlt, s_xkbShift, s_xkbSuper;
-static wp_cursor_shape_device_v1_shape s_mouseCursor;
-static uint32_t s_mouseCursorSerial;
+
+// Per-seat state. A compositor may advertise more than one wl_seat (for example niri
+// exposes a separate keyboard-only seat used for input injection alongside the user's real
+// seat), and a single-seat client that binds the wrong one ends up with a pointer/keyboard
+// that never delivers events. Every seat therefore gets its own device handles and its own
+// xkb state, and all of them feed the one ImGui context, so tracy accepts input from any
+// seat the compositor exposes.
+struct WaylandSeat
+{
+    struct wl_seat* seat = nullptr;
+    struct wl_pointer* pointer = nullptr;
+    struct wp_cursor_shape_device_v1* cursorShapeDev = nullptr;
+    struct wl_keyboard* keyboard = nullptr;
+
+    uint32_t enterSerial = 0;
+    bool pointerOnSurface = false;
+    wp_cursor_shape_device_v1_shape mouseCursor = (wp_cursor_shape_device_v1_shape)0;
+
+    struct xkb_keymap* xkbKeymap = nullptr;
+    struct xkb_state* xkbState = nullptr;
+    struct xkb_compose_table* xkbComposeTable = nullptr;
+    struct xkb_compose_state* xkbComposeState = nullptr;
+    xkb_mod_index_t xkbCtrl = XKB_MOD_INVALID;
+    xkb_mod_index_t xkbAlt = XKB_MOD_INVALID;
+    xkb_mod_index_t xkbShift = XKB_MOD_INVALID;
+    xkb_mod_index_t xkbSuper = XKB_MOD_INVALID;
+};
+
+static std::vector<std::unique_ptr<WaylandSeat>> s_seats;
+
+// A representative seat for requests that need just one (data device / clipboard). Prefer a
+// seat that has a pointer, since that is the user's real seat rather than an auxiliary one.
+static WaylandSeat* PrimarySeat()
+{
+    for( auto& s : s_seats ) if( s->pointer ) return s.get();
+    return s_seats.empty() ? nullptr : s_seats.front().get();
+}
+
+static void ReleaseSeatPointer( WaylandSeat* s )
+{
+    if( s->cursorShapeDev ) { wp_cursor_shape_device_v1_destroy( s->cursorShapeDev ); s->cursorShapeDev = nullptr; }
+    if( s->pointer ) { wl_pointer_release( s->pointer ); s->pointer = nullptr; }
+    s->pointerOnSurface = false;
+}
+
+static void ReleaseSeatKeyboard( WaylandSeat* s )
+{
+    if( s->keyboard ) { wl_keyboard_release( s->keyboard ); s->keyboard = nullptr; }
+    if( s->xkbComposeState ) { xkb_compose_state_unref( s->xkbComposeState ); s->xkbComposeState = nullptr; }
+    if( s->xkbComposeTable ) { xkb_compose_table_unref( s->xkbComposeTable ); s->xkbComposeTable = nullptr; }
+    if( s->xkbState ) { xkb_state_unref( s->xkbState ); s->xkbState = nullptr; }
+    if( s->xkbKeymap ) { xkb_keymap_unref( s->xkbKeymap ); s->xkbKeymap = nullptr; }
+}
 static bool s_hasFocus = false;
 static struct wl_data_device_manager* s_dataDevMgr;
 static struct wl_data_device* s_dataDev;
@@ -266,13 +309,15 @@ static void RecomputeScale()
     tracy::s_wasActive = true;
 }
 
-static void PointerEnter( void*, struct wl_pointer* pointer, uint32_t serial, struct wl_surface* surf, wl_fixed_t sx, wl_fixed_t sy )
+static void PointerEnter( void* data, struct wl_pointer* pointer, uint32_t serial, struct wl_surface* surf, wl_fixed_t sx, wl_fixed_t sy )
 {
-    if( s_cursorShapeDev )
+    auto s = (WaylandSeat*)data;
+    s->pointerOnSurface = true;
+    s->enterSerial = serial;
+    if( s->cursorShapeDev )
     {
-        wp_cursor_shape_device_v1_set_shape( s_cursorShapeDev, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT );
-        s_mouseCursor = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
-        s_mouseCursorSerial = serial;
+        wp_cursor_shape_device_v1_set_shape( s->cursorShapeDev, serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT );
+        s->mouseCursor = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
     }
     else
     {
@@ -282,8 +327,10 @@ static void PointerEnter( void*, struct wl_pointer* pointer, uint32_t serial, st
     io.AddMousePosEvent( wl_fixed_to_double( sx * s_maxScale / 120 ), wl_fixed_to_double( sy * s_maxScale / 120 ) );
 }
 
-static void PointerLeave( void*, struct wl_pointer* pointer, uint32_t serial, struct wl_surface* surf )
+static void PointerLeave( void* data, struct wl_pointer* pointer, uint32_t serial, struct wl_surface* surf )
 {
+    auto s = (WaylandSeat*)data;
+    s->pointerOnSurface = false;
     ImGuiIO& io = ImGui::GetIO();
     io.AddMousePosEvent( -FLT_MAX, -FLT_MAX );
 }
@@ -359,8 +406,9 @@ constexpr struct wl_pointer_listener pointerListener = {
 };
 
 
-static void KeyboardKeymap( void*, struct wl_keyboard* kbd, uint32_t format, int32_t fd, uint32_t size )
+static void KeyboardKeymap( void* data, struct wl_keyboard* kbd, uint32_t format, int32_t fd, uint32_t size )
 {
+    auto s = (WaylandSeat*)data;
     if( format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 )
     {
         close( fd );
@@ -371,13 +419,13 @@ static void KeyboardKeymap( void*, struct wl_keyboard* kbd, uint32_t format, int
     close( fd );
     if( map == MAP_FAILED ) return;
 
-    if( s_xkbKeymap ) xkb_keymap_unref( s_xkbKeymap );
-    s_xkbKeymap = xkb_keymap_new_from_string( s_xkbCtx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS );
+    if( s->xkbKeymap ) xkb_keymap_unref( s->xkbKeymap );
+    s->xkbKeymap = xkb_keymap_new_from_string( s_xkbCtx, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS );
     munmap( map, size );
-    if( !s_xkbKeymap ) return;
+    if( !s->xkbKeymap ) return;
 
-    if( s_xkbState ) xkb_state_unref( s_xkbState );
-    s_xkbState = xkb_state_new( s_xkbKeymap );
+    if( s->xkbState ) xkb_state_unref( s->xkbState );
+    s->xkbState = xkb_state_new( s->xkbKeymap );
 
     const char* locale = getenv( "LC_ALL" );
     if( !locale )
@@ -393,16 +441,16 @@ static void KeyboardKeymap( void*, struct wl_keyboard* kbd, uint32_t format, int
         }
     }
 
-    if( s_xkbComposeTable ) xkb_compose_table_unref( s_xkbComposeTable );
-    s_xkbComposeTable = xkb_compose_table_new_from_locale( s_xkbCtx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS );
+    if( s->xkbComposeTable ) xkb_compose_table_unref( s->xkbComposeTable );
+    s->xkbComposeTable = xkb_compose_table_new_from_locale( s_xkbCtx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS );
 
-    if( s_xkbComposeState ) xkb_compose_state_unref( s_xkbComposeState );
-    s_xkbComposeState = xkb_compose_state_new( s_xkbComposeTable, XKB_COMPOSE_STATE_NO_FLAGS );
+    if( s->xkbComposeState ) xkb_compose_state_unref( s->xkbComposeState );
+    s->xkbComposeState = xkb_compose_state_new( s->xkbComposeTable, XKB_COMPOSE_STATE_NO_FLAGS );
 
-    s_xkbCtrl = xkb_keymap_mod_get_index( s_xkbKeymap, "Control" );
-    s_xkbAlt = xkb_keymap_mod_get_index( s_xkbKeymap, "Mod1" );
-    s_xkbShift = xkb_keymap_mod_get_index( s_xkbKeymap, "Shift" );
-    s_xkbSuper = xkb_keymap_mod_get_index( s_xkbKeymap, "Mod4" );
+    s->xkbCtrl = xkb_keymap_mod_get_index( s->xkbKeymap, "Control" );
+    s->xkbAlt = xkb_keymap_mod_get_index( s->xkbKeymap, "Mod1" );
+    s->xkbShift = xkb_keymap_mod_get_index( s->xkbKeymap, "Shift" );
+    s->xkbSuper = xkb_keymap_mod_get_index( s->xkbKeymap, "Mod4" );
 }
 
 static void KeyboardEnter( void*, struct wl_keyboard* kbd, uint32_t serial, struct wl_surface* surf, struct wl_array* keys )
@@ -423,14 +471,15 @@ static void KeyboardLeave( void*, struct wl_keyboard* kbd, uint32_t serial, stru
     s_hasFocus = false;
 }
 
-static xkb_keysym_t Compose( const xkb_keysym_t sym )
+static xkb_keysym_t Compose( struct xkb_compose_state* composeState, const xkb_keysym_t sym )
 {
     if( sym == XKB_KEY_NoSymbol ) return sym;
-    if( xkb_compose_state_feed( s_xkbComposeState, sym ) != XKB_COMPOSE_FEED_ACCEPTED ) return sym;
-    switch( xkb_compose_state_get_status( s_xkbComposeState ) )
+    if( !composeState ) return sym;
+    if( xkb_compose_state_feed( composeState, sym ) != XKB_COMPOSE_FEED_ACCEPTED ) return sym;
+    switch( xkb_compose_state_get_status( composeState ) )
     {
     case XKB_COMPOSE_COMPOSED:
-        return xkb_compose_state_get_one_sym( s_xkbComposeState );
+        return xkb_compose_state_get_one_sym( composeState );
     case XKB_COMPOSE_COMPOSING:
     case XKB_COMPOSE_CANCELLED:
         return XKB_KEY_NoSymbol;
@@ -440,8 +489,9 @@ static xkb_keysym_t Compose( const xkb_keysym_t sym )
     }
 }
 
-static void KeyboardKey( void*, struct wl_keyboard* kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state )
+static void KeyboardKey( void* data, struct wl_keyboard* kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state )
 {
+    auto s = (WaylandSeat*)data;
     auto& io = ImGui::GetIO();
     if( key < ( sizeof( s_keyTable ) / sizeof( *s_keyTable ) ) )
     {
@@ -457,9 +507,9 @@ static void KeyboardKey( void*, struct wl_keyboard* kbd, uint32_t serial, uint32
     if( state == WL_KEYBOARD_KEY_STATE_PRESSED )
     {
         const xkb_keysym_t* keysyms;
-        if( xkb_state_key_get_syms( s_xkbState, key + 8, &keysyms ) == 1 )
+        if( s->xkbState && xkb_state_key_get_syms( s->xkbState, key + 8, &keysyms ) == 1 )
         {
-            const auto sym = Compose( keysyms[0] );
+            const auto sym = Compose( s->xkbComposeState, keysyms[0] );
             char txt[8];
             if( xkb_keysym_to_utf8( sym, txt, sizeof( txt ) ) > 0 )
             {
@@ -479,16 +529,18 @@ static void KeyboardKey( void*, struct wl_keyboard* kbd, uint32_t serial, uint32
     }
 }
 
-static void KeyboardModifiers( void*, struct wl_keyboard* kbd, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group )
+static void KeyboardModifiers( void* data, struct wl_keyboard* kbd, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group )
 {
-    xkb_state_update_mask( s_xkbState, mods_depressed, mods_latched, mods_locked, 0, 0, group );
+    auto s = (WaylandSeat*)data;
+    if( !s->xkbState ) return;
+    xkb_state_update_mask( s->xkbState, mods_depressed, mods_latched, mods_locked, 0, 0, group );
 
     auto& io = ImGui::GetIO();
 
-    io.AddKeyEvent( ImGuiMod_Ctrl, xkb_state_mod_index_is_active( s_xkbState, s_xkbCtrl, XKB_STATE_MODS_EFFECTIVE ) );
-    io.AddKeyEvent( ImGuiMod_Shift, xkb_state_mod_index_is_active( s_xkbState, s_xkbShift, XKB_STATE_MODS_EFFECTIVE ) );
-    io.AddKeyEvent( ImGuiMod_Alt, xkb_state_mod_index_is_active( s_xkbState, s_xkbAlt, XKB_STATE_MODS_EFFECTIVE ) );
-    io.AddKeyEvent( ImGuiMod_Super, xkb_state_mod_index_is_active( s_xkbState, s_xkbSuper, XKB_STATE_MODS_EFFECTIVE ) );
+    io.AddKeyEvent( ImGuiMod_Ctrl, xkb_state_mod_index_is_active( s->xkbState, s->xkbCtrl, XKB_STATE_MODS_EFFECTIVE ) );
+    io.AddKeyEvent( ImGuiMod_Shift, xkb_state_mod_index_is_active( s->xkbState, s->xkbShift, XKB_STATE_MODS_EFFECTIVE ) );
+    io.AddKeyEvent( ImGuiMod_Alt, xkb_state_mod_index_is_active( s->xkbState, s->xkbAlt, XKB_STATE_MODS_EFFECTIVE ) );
+    io.AddKeyEvent( ImGuiMod_Super, xkb_state_mod_index_is_active( s->xkbState, s->xkbSuper, XKB_STATE_MODS_EFFECTIVE ) );
 }
 
 static void KeyboardRepeatInfo( void*, struct wl_keyboard* kbd, int32_t rate, int32_t delay )
@@ -507,37 +559,31 @@ constexpr struct wl_keyboard_listener keyboardListener = {
 };
 
 
-static void SeatCapabilities( void*, struct wl_seat* seat, uint32_t caps )
+static void SeatCapabilities( void* data, struct wl_seat* seat, uint32_t caps )
 {
+    auto s = (WaylandSeat*)data;
     const bool hasPointer = caps & WL_SEAT_CAPABILITY_POINTER;
     const bool hasKeyboard = caps & WL_SEAT_CAPABILITY_KEYBOARD;
 
-    if( hasPointer && !s_pointer )
+    if( hasPointer && !s->pointer )
     {
-        s_pointer = wl_seat_get_pointer( s_seat );
-        wl_pointer_add_listener( s_pointer, &pointerListener, nullptr );
-        if( s_cursorShape ) s_cursorShapeDev = wp_cursor_shape_manager_v1_get_pointer( s_cursorShape, s_pointer );
+        s->pointer = wl_seat_get_pointer( s->seat );
+        wl_pointer_add_listener( s->pointer, &pointerListener, s );
+        if( s_cursorShape ) s->cursorShapeDev = wp_cursor_shape_manager_v1_get_pointer( s_cursorShape, s->pointer );
     }
-    else if( !hasPointer && s_pointer )
+    else if( !hasPointer && s->pointer )
     {
-        if( s_cursorShapeDev )
-        {
-            wp_cursor_shape_device_v1_destroy( s_cursorShapeDev );
-            s_cursorShapeDev = nullptr;
-        }
-        wl_pointer_release( s_pointer );
-        s_pointer = nullptr;
+        ReleaseSeatPointer( s );
     }
 
-    if( hasKeyboard && !s_keyboard )
+    if( hasKeyboard && !s->keyboard )
     {
-        s_keyboard = wl_seat_get_keyboard( s_seat );
-        wl_keyboard_add_listener( s_keyboard, &keyboardListener, nullptr );
+        s->keyboard = wl_seat_get_keyboard( s->seat );
+        wl_keyboard_add_listener( s->keyboard, &keyboardListener, s );
     }
-    else if( !hasKeyboard && s_keyboard )
+    else if( !hasKeyboard && s->keyboard )
     {
-        wl_keyboard_release( s_keyboard );
-        s_keyboard = nullptr;
+        ReleaseSeatKeyboard( s );
     }
 }
 
@@ -630,8 +676,10 @@ static void RegistryGlobal( void*, struct wl_registry* reg, uint32_t name, const
     }
     else if( strcmp( interface, wl_seat_interface.name ) == 0 )
     {
-        s_seat = (wl_seat*)wl_registry_bind( reg, name, &wl_seat_interface, 5 );
-        wl_seat_add_listener( s_seat, &seatListener, nullptr );
+        auto s = std::make_unique<WaylandSeat>();
+        s->seat = (wl_seat*)wl_registry_bind( reg, name, &wl_seat_interface, 5 );
+        wl_seat_add_listener( s->seat, &seatListener, s.get() );
+        s_seats.push_back( std::move( s ) );
     }
     else if( strcmp( interface, xdg_activation_v1_interface.name ) == 0 )
     {
@@ -659,7 +707,10 @@ static void RegistryGlobal( void*, struct wl_registry* reg, uint32_t name, const
     else if( strcmp( interface, wp_cursor_shape_manager_v1_interface.name ) == 0 )
     {
         s_cursorShape = (wp_cursor_shape_manager_v1*)wl_registry_bind( reg, name, &wp_cursor_shape_manager_v1_interface, 1 );
-        if( s_pointer ) s_cursorShapeDev = wp_cursor_shape_manager_v1_get_pointer( s_cursorShape, s_pointer );
+        for( auto& s : s_seats )
+        {
+            if( s->pointer && !s->cursorShapeDev ) s->cursorShapeDev = wp_cursor_shape_manager_v1_get_pointer( s_cursorShape, s->pointer );
+        }
     }
     else if( strcmp( interface, wl_data_device_manager_interface.name ) == 0 )
     {
@@ -985,7 +1036,7 @@ Backend::Backend( const char* title, const std::function<void()>& redraw, const 
     if( !s_comp ) { fprintf( stderr, "No wayland compositor!\n" ); exit( 1 ); }
     if( !s_shm ) { fprintf( stderr, "No wayland shared memory!\n" ); exit( 1 ); }
     if( !s_wm ) { fprintf( stderr, "No wayland window manager!\n" ); exit( 1 ); }
-    if( !s_seat ) { fprintf( stderr, "No wayland seat!\n" ); exit( 1 ); }
+    if( s_seats.empty() ) { fprintf( stderr, "No wayland seat!\n" ); exit( 1 ); }
 
     s_surf = wl_compositor_create_surface( s_comp );
     wl_surface_add_listener( s_surf, &surfaceListener, nullptr );
@@ -1071,7 +1122,7 @@ Backend::Backend( const char* title, const std::function<void()>& redraw, const 
 
     if( s_dataDevMgr )
     {
-        s_dataDev = wl_data_device_manager_get_data_device( s_dataDevMgr, s_seat );
+        s_dataDev = wl_data_device_manager_get_data_device( s_dataDevMgr, PrimarySeat()->seat );
         wl_data_device_add_listener( s_dataDev, &dataDeviceListener, nullptr );
 
         auto& platform = ImGui::GetPlatformIO();
@@ -1091,7 +1142,13 @@ Backend::~Backend()
     if( s_dataSource ) wl_data_source_destroy( s_dataSource );
     if( s_dataDev ) wl_data_device_destroy( s_dataDev );
     if( s_dataDevMgr ) wl_data_device_manager_destroy( s_dataDevMgr );
-    if( s_cursorShapeDev ) wp_cursor_shape_device_v1_destroy( s_cursorShapeDev );
+    for( auto& s : s_seats )
+    {
+        ReleaseSeatPointer( s.get() );
+        ReleaseSeatKeyboard( s.get() );
+        wl_seat_destroy( s->seat );
+    }
+    s_seats.clear();
     if( s_cursorShape ) wp_cursor_shape_manager_v1_destroy( s_cursorShape );
     if( s_viewport ) wp_viewport_destroy( s_viewport );
     if( s_fracSurf ) wp_fractional_scale_v1_destroy( s_fracSurf );
@@ -1101,8 +1158,6 @@ Backend::~Backend()
     if( s_decoration ) zxdg_decoration_manager_v1_destroy( s_decoration );
     if( s_actToken ) xdg_activation_token_v1_destroy( s_actToken );
     if( s_activation ) xdg_activation_v1_destroy( s_activation );
-    if( s_keyboard ) wl_keyboard_destroy( s_keyboard );
-    if( s_pointer ) wl_pointer_destroy( s_pointer );
     eglMakeCurrent( s_eglDpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT );
     eglDestroySurface( s_eglDpy, s_eglSurf );
     eglDestroyContext( s_eglDpy, s_eglCtx );
@@ -1115,14 +1170,9 @@ Backend::~Backend()
     wl_surface_destroy( s_surf );
     for( auto& v : s_output ) wl_output_destroy( v.second->obj );
     s_output.clear();
-    wl_seat_destroy( s_seat );
     xdg_wm_base_destroy( s_wm );
     wl_shm_destroy( s_shm );
     wl_compositor_destroy( s_comp );
-    if( s_xkbComposeState ) xkb_compose_state_unref( s_xkbComposeState );
-    if( s_xkbComposeTable ) xkb_compose_table_unref( s_xkbComposeTable );
-    if( s_xkbState ) xkb_state_unref( s_xkbState );
-    if( s_xkbKeymap ) xkb_keymap_unref( s_xkbKeymap );
     xkb_context_unref( s_xkbCtx );
     wl_display_disconnect( s_dpy );
 }
@@ -1224,7 +1274,7 @@ void Backend::NewFrame( int& w, int& h )
         }
     }
 
-    if( s_cursorShapeDev )
+    if( s_cursorShape )
     {
         ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
         wp_cursor_shape_device_v1_shape shape;
@@ -1275,16 +1325,17 @@ void Backend::NewFrame( int& w, int& h )
             break;
         };
 
-        if( shape != s_mouseCursor )
+        for( auto& s : s_seats )
         {
-            s_mouseCursor = shape;
+            if( !s->pointer || !s->pointerOnSurface || shape == s->mouseCursor ) continue;
+            s->mouseCursor = shape;
             if( shape == 0 )
             {
-                wl_pointer_set_cursor( s_pointer, s_mouseCursorSerial, nullptr, 0, 0 );
+                wl_pointer_set_cursor( s->pointer, s->enterSerial, nullptr, 0, 0 );
             }
-            else
+            else if( s->cursorShapeDev )
             {
-                wp_cursor_shape_device_v1_set_shape( s_cursorShapeDev, s_mouseCursorSerial, shape );
+                wp_cursor_shape_device_v1_set_shape( s->cursorShapeDev, s->enterSerial, shape );
             }
         }
     }
