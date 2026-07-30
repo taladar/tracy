@@ -108,6 +108,10 @@ class FileRead
 
         bool inputReady = false;
         bool exit = false;
+        // Main-thread-only: true while this stream still has a block in flight that
+        // will produce output. Cleared once its final block is consumed at EOF, so a
+        // subsequent request detects a read past the end of a truncated/corrupt file.
+        bool pending = true;
         alignas(64) std::atomic<bool> outputReady;
 
         std::mutex signalLock;
@@ -563,6 +567,10 @@ private:
     void GetNextDataBlock()
     {
         auto& hnd = *m_streams[m_streamId];
+        // If this stream has no block in flight, no decompressor will ever set
+        // outputReady - the loader is asking for more data than the file holds.
+        // Bail out instead of busy-waiting forever on a truncated/corrupt trace.
+        if( !hnd.pending ) throw FileReadError();
         while( hnd.outputReady.load( std::memory_order_acquire ) == false ) { YieldThread(); }
         hnd.outputReady.store( false, std::memory_order_relaxed );
         m_buf = hnd.stream.GetBuffer();
@@ -578,6 +586,10 @@ private:
             hnd.signal.notify_one();
             lock.unlock();
             m_dataOffset += sz;
+        }
+        else
+        {
+            hnd.pending = false;
         }
 
         m_streamId = ( m_streamId + 1 ) % m_streams.size();

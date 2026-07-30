@@ -1007,6 +1007,14 @@ static void DrawContents()
                                 badVer.state = tracy::BadVersionState::LoadFailure;
                                 badVer.msg = e.msg;
                             }
+                            catch( const tracy::FileReadError& )
+                            {
+                                badVer.state = tracy::BadVersionState::ReadError;
+                            }
+                            catch( const tracy::NotTracyDump& )
+                            {
+                                badVer.state = tracy::BadVersionState::BadFile;
+                            }
                         } );
                     }
                 }
