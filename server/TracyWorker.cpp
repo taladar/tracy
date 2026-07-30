@@ -1787,6 +1787,7 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                             auto cit = t->ctxSwitchSamples.begin();
                             for( auto& sd : t->samples )
                             {
+                                if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                                 bool isCtxSwitch = false;
                                 if( cit != t->ctxSwitchSamples.end() )
                                 {
@@ -1834,7 +1835,11 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                                 }
                             }
                         }
-                        for( auto& v : counts ) UpdateSampleStatistics( v.first, v.second, false );
+                        for( auto& v : counts )
+                        {
+                            if( m_shutdown.load( std::memory_order_relaxed ) ) return;
+                            UpdateSampleStatistics( v.first, v.second, false );
+                        }
                     }
                     std::lock_guard<std::mutex> lock( m_data.lock );
                     m_data.callstackSamplesReady = true;
@@ -1851,6 +1856,7 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                             {
                                 for( auto& sd : t->samples )
                                 {
+                                    if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                                     gcnt += AddGhostZone( GetCallstack( sd.callstack.Val() ), &t->ghostZones, sd.time.Val() );
                                 }
                             }
@@ -1858,6 +1864,7 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                             {
                                 for( auto& sd : t->samples )
                                 {
+                                    if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                                     const auto st = sd.time.Val();
                                     if( st != 0 ) gcnt += AddGhostZone( GetCallstack( sd.callstack.Val() ), &t->ghostZones, st );
                                 }
@@ -1872,9 +1879,11 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                 jobs.emplace_back( std::thread( [this] {
                     for( auto& t : m_data.threads )
                     {
+                        if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                         uint16_t tid = CompressThread( t->id );
                         for( auto& v : t->samples )
                         {
+                            if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                             const auto& time = v.time;
                             const auto cs = v.callstack.Val();
                             const auto& callstack = GetCallstack( cs );
@@ -1912,10 +1921,12 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                     }
                     for( auto& v : m_data.symbolSamples )
                     {
+                        if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                         pdqsort_branchless( v.second.begin(), v.second.end(), []( const auto& lhs, const auto& rhs ) { return lhs.time.Val() < rhs.time.Val(); } );
                     }
                     for( auto& v : m_data.childSamples )
                     {
+                        if( m_shutdown.load( std::memory_order_relaxed ) ) return;
                         pdqsort_branchless( v.second.begin(), v.second.end(), []( const auto& lhs, const auto& rhs ) { return lhs.time.Val() < rhs.time.Val(); } );
                     }
                     std::lock_guard<std::mutex> lock( m_data.lock );
@@ -7247,6 +7258,7 @@ void Worker::ReconstructMemAllocPlot( MemData& mem )
 
         for(;;)
         {
+            if( m_shutdown.load( std::memory_order_relaxed ) ) return;
             if( atime < ftime )
             {
                 usage += int64_t( aptr->Size() );
@@ -7338,6 +7350,7 @@ void Worker::ReconstructContextSwitchUsage()
     uint8_t own = 0;
     for(;;)
     {
+        if( m_shutdown.load( std::memory_order_relaxed ) ) return;
         int64_t nextTime = std::numeric_limits<int64_t>::max();
         bool atEnd = true;
         for( int i=0; i<cpucnt; i++ )
