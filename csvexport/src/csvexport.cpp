@@ -275,7 +275,19 @@ int main(int argc, char** argv)
         return 1;
     }
 
-    auto worker = tracy::Worker(*f);
+    // Only load and reconstruct the event types this tool actually consumes.
+    // The CPU/GPU zone timelines (and the ProcessTimeline background job that
+    // fills SourceLocationZones) always run regardless of the mask, so all we
+    // need to opt into here are messages (-m) and plots (-p). Leaving the mask
+    // at EventType::All would also load context switches, samples, frame images
+    // and memory data, and spawn their background reconstruction jobs -
+    // including several that never poll m_shutdown and that ~Worker joins before
+    // the process can exit. None of that output is used by csvexport.
+    uint32_t eventMask = tracy::EventType::None;
+    if (args.unwrapMessages) eventMask |= tracy::EventType::Messages;
+    if (args.plot)           eventMask |= tracy::EventType::Plots;
+
+    auto worker = tracy::Worker(*f, (tracy::EventType::Type)eventMask);
 
     if (args.unwrapMessages) 
     {
