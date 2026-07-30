@@ -21,6 +21,11 @@
 #include <inttypes.h>
 #include <sys/stat.h>
 
+#ifdef TRACY_VERIFY_GHOST_ZONES
+#  include <stdio.h>
+#  include <stdlib.h>
+#endif
+
 #include <capstone.h>
 
 #define ZDICT_STATIC_LINKING_ONLY
@@ -1899,26 +1904,10 @@ Worker::Worker( FileRead& f, EventType::Type eventMask, bool bgTasks, bool allow
                     for( auto& t : m_data.threads )
                     {
                         if( m_shutdown.load( std::memory_order_relaxed ) ) return;
-                        if( !t->samples.empty() )
-                        {
-                            if( t->samples[0].time.Val() != 0 )
-                            {
-                                for( auto& sd : t->samples )
-                                {
-                                    if( m_shutdown.load( std::memory_order_relaxed ) ) return;
-                                    gcnt += AddGhostZone( GetCallstack( sd.callstack.Val() ), &t->ghostZones, sd.time.Val() );
-                                }
-                            }
-                            else
-                            {
-                                for( auto& sd : t->samples )
-                                {
-                                    if( m_shutdown.load( std::memory_order_relaxed ) ) return;
-                                    const auto st = sd.time.Val();
-                                    if( st != 0 ) gcnt += AddGhostZone( GetCallstack( sd.callstack.Val() ), &t->ghostZones, st );
-                                }
-                            }
-                        }
+                        gcnt += ReconstructThreadGhostZones( t );
+#ifdef TRACY_VERIFY_GHOST_ZONES
+                        VerifyThreadGhostZones( t );
+#endif
                     }
                     std::lock_guard<std::mutex> lock( m_data.lock );
                     m_data.ghostZonesReady = true;
@@ -4515,6 +4504,288 @@ int Worker::AddGhostZone( const VarArray<CallstackFrameId>& cs, Vector<GhostZone
     }
     return gcnt;
 }
+
+// Bulk ghost-zone reconstruction for one thread, used by the file-load background
+// job (which processes all of a thread's samples in one contiguous, time-ordered
+// pass; nothing reads the ghost data until ghostZonesReady is set). It produces
+// output identical to calling AddGhostZone() per sample, but avoids the two costs
+// that make that O(samples * stack-depth):
+//   1. Consecutive samples with the same callstack (the common case - a hot
+//      function sampled repeatedly) are fast-pathed: no inline-stack rebuild, no
+//      per-level frame comparison, just the leaf's end advanced.
+//   2. An open zone's end is written lazily. Instead of rewriting every ancestor's
+//      end on every sample, only the leaf carries the live end; ancestors are set
+//      once, when they close (a later sample diverges above them) or at finalize.
+// This is deliberately NOT used by the live-capture path (ProcessCallstackSample /
+// HandlePostponedGhostZones): live rendering can observe the ghost tree between
+// samples, so it needs the eager per-sample ends that AddGhostZone maintains, and
+// it must handle callstack frames that are not yet known - neither applies here,
+// where all frames are already loaded and the pass runs to completion first.
+int Worker::ReconstructThreadGhostZones( ThreadData* td )
+{
+    const auto sampleCount = td->samples.size();
+    if( sampleCount == 0 ) return 0;
+
+    const int64_t period = m_samplingPeriod;
+    // The load job skips leading zero-time samples exactly when the first sample's
+    // time is zero (mirrors the two-branch loop this replaces).
+    const bool skipZero = td->samples[0].time.Val() == 0;
+
+    // Explicit rightmost open path. Level 0 is td->ghostZones; level k>=1 is
+    // m_data.ghostChildren[openChild[k-1]]. The open zone at each level is that
+    // vector's back(). openSym caches each open level's symbol so divergence is a
+    // plain symAddr compare without re-deriving frames.
+    std::vector<int32_t> openChild;
+    std::vector<uint64_t> openSym;
+    uint32_t lastCs = std::numeric_limits<uint32_t>::max();
+    int gcnt = 0;
+
+    auto levelVec = [this, td, &openChild]( size_t k ) -> Vector<GhostZone>& {
+        return k == 0 ? td->ghostZones : m_data.ghostChildren[openChild[k-1]];
+    };
+
+    for( uint64_t s = 0; s < sampleCount; s++ )
+    {
+        if( m_shutdown.load( std::memory_order_relaxed ) ) return gcnt;
+        const auto& sd = td->samples[s];
+        const auto t = (int64_t)sd.time.Val();
+        if( skipZero && t == 0 ) continue;
+        const auto csId = sd.callstack.Val();
+        const size_t L = openSym.size();
+
+        if( L != 0 && csId == lastCs )
+        {
+            // Identical callstack: advance only the leaf end (ancestors deferred).
+            // Samples are time-ordered so this never moves an end backwards.
+            levelVec( L-1 ).back().end.SetVal( t + period );
+            continue;
+        }
+
+        lastCs = csId;
+        GetStackWithInlines( m_inlineStack, GetCallstack( csId ) );
+        const size_t newL = m_inlineStack.size();
+
+        size_t P = 0;
+        const size_t maxP = L < newL ? L : newL;
+        while( P < maxP && openSym[P] == m_inlineStack[P].symAddr ) P++;
+
+        // Close the abandoned suffix [P, L). The eager algorithm clamps the whole
+        // open chain to t before matching, so a closed zone ends at
+        // min(t, previous-open-end); the leaf holds that previous-open-end.
+        if( P < L )
+        {
+            const int64_t oldLeafEnd = levelVec( L-1 ).back().end.Val();
+            const int64_t closeEnd = t < oldLeafEnd ? t : oldLeafEnd;
+            for( size_t k = P; k < L; k++ ) levelVec( k ).back().end.SetVal( closeEnd );
+        }
+
+        openSym.resize( P );
+        openChild.resize( P >= 1 ? P-1 : 0 );
+
+        if( P < newL )
+        {
+            // Append levels [P, newL) as time-ordered siblings under level P-1.
+            Vector<GhostZone>* appendVec;
+            if( P == 0 )
+            {
+                appendVec = &td->ghostZones;
+            }
+            else
+            {
+                GhostZone& parent = levelVec( P-1 ).back();
+                if( parent.child < 0 )
+                {
+                    parent.child = (int32_t)m_data.ghostChildren.size();
+                    appendVec = &m_data.ghostChildren.push_next();
+                }
+                else
+                {
+                    appendVec = &m_data.ghostChildren[parent.child];
+                }
+                openChild.push_back( parent.child );
+            }
+
+            for( size_t k = P; k < newL; k++ )
+            {
+                gcnt++;
+                uint32_t fid;
+                GhostKey key { m_inlineStack[k].frame, m_inlineStack[k].inlineFrame };
+                auto it = m_data.ghostFramesMap.find( key );
+                if( it == m_data.ghostFramesMap.end() )
+                {
+                    fid = uint32_t( m_data.ghostFrames.size() );
+                    m_data.ghostFrames.push_back( key );
+                    m_data.ghostFramesMap.emplace( key, fid );
+                }
+                else
+                {
+                    fid = it->second;
+                }
+                openSym.push_back( m_inlineStack[k].symAddr );
+                auto& zone = appendVec->push_next();
+                zone.start.SetVal( t );
+                zone.end.SetVal( t + period );
+                zone.frame.SetVal( fid );
+                if( k+1 == newL )
+                {
+                    zone.child = -1;
+                }
+                else
+                {
+                    zone.child = (int32_t)m_data.ghostChildren.size();
+                    openChild.push_back( zone.child );
+                    appendVec = &m_data.ghostChildren.push_next();
+                }
+            }
+        }
+        else
+        {
+            // New stack is a prefix of the old one: the existing level-(newL-1)
+            // zone becomes the leaf again; extend its end.
+            levelVec( newL-1 ).back().end.SetVal( t + period );
+        }
+    }
+
+    // Finalize: the still-open ancestors carry deferred ends; set them to the last
+    // leaf end (the eager algorithm leaves the whole trailing open chain there).
+    const size_t L = openSym.size();
+    if( L > 0 )
+    {
+        const int64_t finalEnd = levelVec( L-1 ).back().end.Val();
+        for( size_t k = 0; k+1 < L; k++ ) levelVec( k ).back().end.SetVal( finalEnd );
+    }
+
+    return gcnt;
+}
+
+#ifdef TRACY_VERIFY_GHOST_ZONES
+// Deep-compare a ghost level produced by ReconstructThreadGhostZones (children in
+// m_data.ghostChildren, frames in m_data.ghostFrames) against a reference level.
+void Worker::VerifyGhostLevel( const Vector<GhostZone>& a, const Vector<GhostZone>& b,
+    const Vector<Vector<GhostZone>>& bChildren, const Vector<GhostKey>& bFrames )
+{
+    if( a.size() != b.size() )
+    {
+        fprintf( stderr, "ghost verify: sibling count %zu != %zu\n", (size_t)a.size(), (size_t)b.size() );
+        abort();
+    }
+    for( size_t i=0; i<a.size(); i++ )
+    {
+        const auto& za = a[i];
+        const auto& zb = b[i];
+        if( za.start.Val() != zb.start.Val() || za.end.Val() != zb.end.Val() )
+        {
+            fprintf( stderr, "ghost verify: span [%" PRIi64 ",%" PRIi64 "] != [%" PRIi64 ",%" PRIi64 "]\n",
+                za.start.Val(), za.end.Val(), zb.start.Val(), zb.end.Val() );
+            abort();
+        }
+        const auto& ka = m_data.ghostFrames[za.frame.Val()];
+        const auto& kb = bFrames[zb.frame.Val()];
+        if( memcmp( &ka, &kb, sizeof( GhostKey ) ) != 0 )
+        {
+            fprintf( stderr, "ghost verify: frame key mismatch\n" );
+            abort();
+        }
+        if( ( za.child < 0 ) != ( zb.child < 0 ) )
+        {
+            fprintf( stderr, "ghost verify: child presence mismatch\n" );
+            abort();
+        }
+        if( za.child >= 0 ) VerifyGhostLevel( m_data.ghostChildren[za.child], bChildren[zb.child], bChildren, bFrames );
+    }
+}
+
+// Reconstruct td's ghost zones with the original per-sample algorithm into isolated
+// arenas and assert the fast/lazy ReconstructThreadGhostZones produced byte-identical
+// output. Build with -DTRACY_VERIFY_GHOST_ZONES and load a sampled trace to exercise.
+void Worker::VerifyThreadGhostZones( ThreadData* td )
+{
+    Vector<GhostZone> refZones;
+    Vector<Vector<GhostZone>> refChildren;
+    unordered_flat_map<GhostKey, uint32_t, GhostKeyHasher, GhostKeyComparator> refFramesMap;
+    Vector<GhostKey> refFrames;
+    Vector<InlineStackData> inlineStack;
+
+    // Faithful copy of AddGhostZone, retargeted onto the local reference arenas.
+    auto addRef = [&]( const VarArray<CallstackFrameId>& cs, Vector<GhostZone>* vec, uint64_t t )
+    {
+        inlineStack.clear();
+        int sidx = cs.size() - 1;
+        do
+        {
+            auto& entry = cs[sidx];
+            const auto frame = GetCallstackFrame( entry );
+            if( frame )
+            {
+                uint8_t i = frame->size;
+                do { i--; inlineStack.push_back( InlineStackData { frame->data[i].symAddr, entry, i } ); } while( i != 0 );
+            }
+            else
+            {
+                inlineStack.push_back( InlineStackData { GetCanonicalPointer( entry ), entry, 0 } );
+            }
+        }
+        while( sidx-- > 0 );
+
+        if( !vec->empty() && vec->back().end.Val() > (int64_t)t )
+        {
+            const auto rbt = vec->back().end.Val();
+            auto tmp = vec;
+            for(;;)
+            {
+                auto& back = tmp->back();
+                if( back.end.Val() != rbt ) break;
+                back.end.SetVal( t );
+                if( back.child < 0 ) break;
+                tmp = &refChildren[back.child];
+            }
+        }
+        const int64_t refBackTime = vec->empty() ? 0 : vec->back().end.Val();
+        size_t idx = 0;
+        while( !vec->empty() && idx < inlineStack.size() )
+        {
+            auto& back = vec->back();
+            const auto& backKey = refFrames[back.frame.Val()];
+            const auto backFrame = GetCallstackFrame( backKey.frame );
+            if( !backFrame ) break;
+            const auto& inlineFrame = backFrame->data[backKey.inlineFrame];
+            if( inlineFrame.symAddr != inlineStack[idx].symAddr ) break;
+            if( back.end.Val() != refBackTime ) break;
+            back.end.SetVal( t + m_samplingPeriod );
+            if( ++idx == inlineStack.size() ) break;
+            if( back.child < 0 ) { back.child = refChildren.size(); vec = &refChildren.push_next(); }
+            else vec = &refChildren[back.child];
+        }
+        while( idx < inlineStack.size() )
+        {
+            uint32_t fid;
+            GhostKey key { inlineStack[idx].frame, inlineStack[idx].inlineFrame };
+            auto it = refFramesMap.find( key );
+            if( it == refFramesMap.end() ) { fid = uint32_t( refFrames.size() ); refFrames.push_back( key ); refFramesMap.emplace( key, fid ); }
+            else fid = it->second;
+            auto& zone = vec->push_next();
+            zone.start.SetVal( t );
+            zone.end.SetVal( t + m_samplingPeriod );
+            zone.frame.SetVal( fid );
+            if( ++idx == inlineStack.size() ) zone.child = -1;
+            else { zone.child = refChildren.size(); vec = &refChildren.push_next(); }
+        }
+    };
+
+    if( td->samples.size() != 0 )
+    {
+        const bool skipZero = td->samples[0].time.Val() == 0;
+        for( auto& sd : td->samples )
+        {
+            const auto st = sd.time.Val();
+            if( skipZero && st == 0 ) continue;
+            addRef( GetCallstack( sd.callstack.Val() ), &refZones, st );
+        }
+    }
+
+    VerifyGhostLevel( td->ghostZones, refZones, refChildren, refFrames );
+}
+#endif
 
 void Worker::HandlePostponedGhostZones()
 {
