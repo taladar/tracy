@@ -960,6 +960,11 @@ private:
     void UpdateSampleStatisticsImpl( const CallstackFrameData** frames, uint16_t framesCount, uint32_t count, const VarArray<CallstackFrameId>& cs );
     tracy_force_inline void GetStackWithInlines( Vector<InlineStackData>& ret, const VarArray<CallstackFrameId>& cs );
     tracy_force_inline int AddGhostZone( const VarArray<CallstackFrameId>& cs, Vector<GhostZone>* vec, uint64_t t );
+    int ReconstructThreadGhostZones( ThreadData* td );
+#ifdef TRACY_VERIFY_GHOST_ZONES
+    void VerifyThreadGhostZones( ThreadData* td );
+    void VerifyGhostLevel( const Vector<GhostZone>& a, const Vector<GhostZone>& b, const Vector<Vector<GhostZone>>& bChildren, const Vector<GhostKey>& bFrames );
+#endif
 #endif
 
     tracy_force_inline int64_t ReadTimeline( FileRead& f, ZoneEvent* zone, int64_t refTime, int32_t& childIdx );
