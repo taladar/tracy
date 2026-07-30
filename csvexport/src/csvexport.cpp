@@ -287,9 +287,34 @@ int main(int argc, char** argv)
     if (args.unwrapMessages) eventMask |= tracy::EventType::Messages;
     if (args.plot)           eventMask |= tracy::EventType::Plots;
 
-    auto worker = tracy::Worker(*f, (tracy::EventType::Type)eventMask);
+    std::unique_ptr<tracy::Worker> workerPtr;
+    try
+    {
+        workerPtr = std::make_unique<tracy::Worker>(*f, (tracy::EventType::Type)eventMask);
+    }
+    catch (const tracy::UnsupportedVersion& e)
+    {
+        fprintf(stderr, "The trace file %s is from an unsupported version (%i).\n", args.trace_file, e.version);
+        return 1;
+    }
+    catch (const tracy::NotTracyDump&)
+    {
+        fprintf(stderr, "%s is not a tracy trace.\n", args.trace_file);
+        return 1;
+    }
+    catch (const tracy::FileReadError&)
+    {
+        fprintf(stderr, "Failed to read %s: the trace file is truncated or corrupt.\n", args.trace_file);
+        return 1;
+    }
+    catch (const std::exception& e)
+    {
+        fprintf(stderr, "Failed to load %s: %s\n", args.trace_file, e.what());
+        return 1;
+    }
+    auto& worker = *workerPtr;
 
-    if (args.unwrapMessages) 
+    if (args.unwrapMessages)
     {
         const auto& msgs = worker.GetMessages();
     
