@@ -106,7 +106,7 @@ public:
 #ifdef __EMSCRIPTEN__
         pdqsort_branchless( se, ue, comp );
 #else
-        ppqsort::sort( ppqsort::execution::par, se, ue, comp );
+        ppqsort::sort( ppqsort::execution::seq, se, ue, comp );
 #endif
         const auto ss = std::lower_bound( sb, se, *se, comp );
         const auto uu = std::lower_bound( se, ue, *sl, comp );
