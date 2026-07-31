@@ -537,7 +537,7 @@ void View::DrawFindZone()
 #ifdef __EMSCRIPTEN__
                 pdqsort_branchless( mid, vec.end() );
 #else
-                ppqsort::sort( ppqsort::execution::par, mid, vec.end() );
+                ppqsort::sort( ppqsort::execution::seq, mid, vec.end() );
 #endif
                 std::inplace_merge( vec.begin(), mid, vec.end() );
 
